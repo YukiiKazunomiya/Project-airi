@@ -7,6 +7,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import SessionsDialog from './sessions-dialog.vue'
+import SessionsMobileDrawer from './sessions-mobile-drawer.vue'
 
 import { useAnalytics } from '../../../../composables/use-analytics'
 import { useBreakpoints } from '../../../../composables/use-breakpoints'
@@ -27,6 +28,8 @@ interface ChatSessionActions {
 }
 
 interface Props {
+  /** Forces desktop Electron to use the dialog presentation. */
+  presentation?: 'responsive' | 'dialog'
   /**
    * Overrides local store mutations when the host window is a synchronized
    * follower. The default writes directly to the local session store.
@@ -34,7 +37,9 @@ interface Props {
   sessionActions?: ChatSessionActions
 }
 
-const props = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), {
+  presentation: 'responsive',
+})
 
 /**
  * Bottom-sheet (mobile) / centered-modal (desktop) UI surface that lists every
@@ -59,6 +64,7 @@ const props = defineProps<Props>()
 const showDialog = defineModel({ type: Boolean, default: false, required: false })
 
 const { isDesktop } = useBreakpoints()
+const useDialogPresentation = computed(() => props.presentation === 'dialog' || isDesktop.value)
 const screenSafeArea = useScreenSafeArea()
 const { t } = useI18n()
 
@@ -257,9 +263,10 @@ watch(showDialog, async (open) => {
 
 <template>
   <SessionsDialog
+    v-if="useDialogPresentation"
     v-model:open="showDialog"
     :rows="rows"
-    :is-desktop="isDesktop"
+    :is-desktop="useDialogPresentation"
     :is-creating-session="isCreatingSession"
     :mobile-padding-bottom="mobilePaddingBottom"
     @new-session="startNewSession"
@@ -270,4 +277,18 @@ watch(showDialog, async (open) => {
       <slot name="trigger" />
     </template>
   </SessionsDialog>
+  <SessionsMobileDrawer
+    v-else
+    v-model:open="showDialog"
+    :rows="rows"
+    :is-creating-session="isCreatingSession"
+    :mobile-padding-bottom="mobilePaddingBottom"
+    @new-session="startNewSession"
+    @select-session="selectSession"
+    @delete-session="deleteSession"
+  >
+    <template #trigger>
+      <slot name="trigger" />
+    </template>
+  </SessionsMobileDrawer>
 </template>

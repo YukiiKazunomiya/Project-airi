@@ -29,7 +29,11 @@ const sessionActions = {
       class="interaction-area block"
       h-full w-full p-4 transition="opacity duration-250"
     />
-    <ChatSessionsDrawer v-model="sessionsDrawerOpen" :session-actions="sessionActions" />
+    <ChatSessionsDrawer
+      v-model="sessionsDrawerOpen"
+      presentation="dialog"
+      :session-actions="sessionActions"
+    />
   </div>
 </template>
 
