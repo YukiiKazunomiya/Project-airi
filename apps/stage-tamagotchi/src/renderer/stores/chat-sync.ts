@@ -491,6 +491,13 @@ export const useChatSyncStore = defineStore('stage-tamagotchi:chat-sync', () => 
     chatSession.setSessionMessages(sessionId, nextMessages)
   }
 
+  async function executeCleanup(sessionId = activeSessionId.value) {
+    // Clearing an authority-known metadata-only session before hydration
+    // would persist a system-only replacement over its existing history.
+    await requireSessionHydrated(sessionId)
+    cleanupMessages(sessionId)
+  }
+
   function appendIngestErrorMessage(payload: IngestCommandPayload, message: string) {
     const sessionId = payload.sessionId || activeSessionId.value
     const nextMessages = [
@@ -549,7 +556,7 @@ export const useChatSyncStore = defineStore('stage-tamagotchi:chat-sync', () => 
           await executeToolCallRerunCommand(message.payload)
           break
         case 'cleanup':
-          cleanupMessages(message.payload.sessionId)
+          await executeCleanup(message.payload.sessionId)
           break
         case 'delete-message':
           await executeDeleteMessage(message.payload)
@@ -778,7 +785,7 @@ export const useChatSyncStore = defineStore('stage-tamagotchi:chat-sync', () => 
 
   async function requestCleanup(sessionId?: string) {
     if (mode.value === 'authority') {
-      cleanupMessages(sessionId)
+      await executeCleanup(sessionId)
       return
     }
 

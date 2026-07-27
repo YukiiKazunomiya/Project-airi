@@ -805,6 +805,38 @@ describe('useChatSyncStore', async () => {
     followerStore.dispose()
   })
 
+  // https://github.com/moeru-ai/airi/issues/2085
+  it('hydrates a follower cleanup target before clearing it for Issue #2085', async () => {
+    // ROOT CAUSE:
+    //
+    // Cleanup previously wrote the system-only fallback immediately when the
+    // authority had only metadata for a follower-selected session, replacing
+    // its persisted history before IndexedDB hydration completed.
+    let finishHydration: ((loaded: boolean) => void) | undefined
+    mockState.loadSession.mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+      finishHydration = resolve
+    }))
+
+    const { authorityStore, followerStore } = initializeAuthorityAndFollower()
+    const pendingCleanup = followerStore.requestCleanup('session-2')
+
+    await vi.waitFor(() => {
+      expect(mockState.loadSession).toHaveBeenCalledWith('session-2')
+    })
+    let cleanupSettled = false
+    void pendingCleanup.then(() => {
+      cleanupSettled = true
+    })
+    await Promise.resolve()
+    expect(cleanupSettled).toBe(false)
+
+    finishHydration?.(true)
+    await expect(pendingCleanup).resolves.toBeUndefined()
+
+    authorityStore.dispose()
+    followerStore.dispose()
+  })
+
   // https://github.com/moeru-ai/airi/pull/2086#discussion_r3628917803
   it('cancels authority sends before deleting a follower session for Issue #2085', async () => {
     // ROOT CAUSE:
