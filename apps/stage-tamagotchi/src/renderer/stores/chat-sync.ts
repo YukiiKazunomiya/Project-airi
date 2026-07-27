@@ -196,6 +196,7 @@ function logChatSyncError(message: string, error: unknown, details: Record<strin
 export const useChatSyncStore = defineStore('stage-tamagotchi:chat-sync', () => {
   const instanceId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
   const mode = ref<ChatSyncMode>('inactive')
+  let selectionGeneration = 0
   const authorityId = ref<string | null>(null)
 
   const chatSession = useChatSessionStore()
@@ -826,6 +827,7 @@ export const useChatSyncStore = defineStore('stage-tamagotchi:chat-sync', () => 
     if (mode.value === 'authority')
       return chatSession.createSession(characterId, { setActive: true })
 
+    const requestSelectionGeneration = selectionGeneration
     const sessionId = await dispatch<string>({
       type: 'command',
       requestId: createRequestId(),
@@ -837,13 +839,18 @@ export const useChatSyncStore = defineStore('stage-tamagotchi:chat-sync', () => 
     // BroadcastChannel preserves sender ordering, so the authority snapshot
     // is applied before its response. This local choice prevents later
     // snapshots from restoring the follower's previously active session.
-    chatSession.setActiveSessionLocally(sessionId)
-    reconcileStreamSnapshot()
+    // A newer local selection owns the follower view; the create response must
+    // not take it back when the authority finishes its persistence request.
+    if (selectionGeneration === requestSelectionGeneration) {
+      chatSession.setActiveSessionLocally(sessionId)
+      reconcileStreamSnapshot()
+    }
     return sessionId
   }
 
   /** Selects a session only in this window, preserving the follower's independent chat view. */
   async function requestSelectSession(sessionId: string) {
+    selectionGeneration += 1
     chatSession.setActiveSessionLocally(sessionId)
     reconcileStreamSnapshot()
   }

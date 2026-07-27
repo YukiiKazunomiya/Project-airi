@@ -775,6 +775,36 @@ describe('useChatSyncStore', async () => {
     followerStore.dispose()
   })
 
+  // https://github.com/moeru-ai/airi/issues/2085
+  it('preserves a newer follower selection while session creation is pending for Issue #2085', async () => {
+    // ROOT CAUSE:
+    //
+    // A delayed authority create response unconditionally activated its new
+    // session in the follower, overwriting a conversation selected while the
+    // IndexedDB write was still pending.
+    let finishCreate: ((sessionId: string) => void) | undefined
+    mockState.createSession.mockImplementationOnce(() => new Promise<string>((resolve) => {
+      finishCreate = resolve
+    }))
+
+    const { authorityStore, followerStore } = initializeAuthorityAndFollower()
+    const pendingCreate = followerStore.requestCreateSession('default')
+
+    await vi.waitFor(() => {
+      expect(mockState.createSession).toHaveBeenCalledWith('default', { setActive: false })
+    })
+
+    await followerStore.requestSelectSession('session-1')
+    finishCreate?.('session-2')
+    await expect(pendingCreate).resolves.toBe('session-2')
+
+    expect(mockState.activeSessionId.value).toBe('session-1')
+    expect(mockState.setActiveSessionLocally).not.toHaveBeenCalledWith('session-2')
+
+    authorityStore.dispose()
+    followerStore.dispose()
+  })
+
   // https://github.com/moeru-ai/airi/pull/2086#discussion_r3628917803
   it('cancels authority sends before deleting a follower session for Issue #2085', async () => {
     // ROOT CAUSE:
