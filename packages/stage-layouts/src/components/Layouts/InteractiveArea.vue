@@ -17,12 +17,13 @@ import ChatContainer from '../Widgets/ChatContainer.vue'
 import { useChatToolCallRerun } from '../../composables/useChatToolCallRerun'
 
 const { isReady } = useDeferredMount()
-const { sending } = storeToRefs(useChatOrchestratorStore())
-const { messages } = storeToRefs(useChatSessionStore())
+const { activeSendSessionId, sending } = storeToRefs(useChatOrchestratorStore())
+const { activeSessionId, messages } = storeToRefs(useChatSessionStore())
 const { streamingMessage } = storeToRefs(useChatStreamStore())
 
 const isLoading = ref(true)
 const historyMessages = computed(() => messages.value as unknown as ChatHistoryItem[])
+const isActiveSessionSending = computed(() => sending.value && activeSendSessionId.value === activeSessionId.value)
 const { trackChatMessageDeleted } = useAnalytics()
 const { rerunToolCall } = useChatToolCallRerun()
 
@@ -51,7 +52,7 @@ function handleDeleteMessage(index: number) {
           <ChatHistory
             v-if="isReady"
             :messages="historyMessages"
-            :sending="sending"
+            :sending="isActiveSessionSending"
             :streaming-message="streamingMessage"
             h-full
             variant="desktop"
