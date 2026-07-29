@@ -26,9 +26,10 @@ export function parseMayStructuredMessage(responseText: string) {
     logger.withField('text', JSON.stringify(responseText)).withField('result', result).log('Multiple messages detected')
 
     const parsedResponse = parse(result[0]) as ({ messages?: unknown, reply_to_message_id?: unknown } | undefined)
-    const hasMessagesArray = Array.isArray(parsedResponse?.messages)
+    const rawMessages = parsedResponse?.messages
+    const hasMessagesArray = Array.isArray(rawMessages)
     const messages = hasMessagesArray
-      ? parsedResponse.messages.filter((message): message is string => typeof message === 'string' && message.trim() !== '')
+      ? rawMessages.filter((message): message is string => typeof message === 'string' && message.trim() !== '')
       : []
     const replyToMessageId = typeof parsedResponse?.reply_to_message_id === 'string'
       ? parsedResponse.reply_to_message_id
@@ -109,9 +110,9 @@ export async function sendMessage(
     messages: responseText,
     response: res.text,
     now: new Date().toLocaleString(),
-    totalTokens: res.usage.total_tokens,
-    promptTokens: res.usage.prompt_tokens,
-    completion_tokens: res.usage.completion_tokens,
+    totalTokens: res.usage.totalTokens,
+    promptTokens: res.usage.inputTokens,
+    completion_tokens: res.usage.outputTokens,
   }).log('Message split')
 
   const structuredMessage = parseMayStructuredMessage(res.text)

@@ -127,40 +127,32 @@ describe('isToolRelatedError', () => {
     })
   }
 
-  it('resolves from steps while still forwarding tool_calls finish events', async () => {
-    let onEvent: ((event: unknown) => Promise<void>) | undefined
-    streamTextMock.mockImplementation((options: { onEvent: (event: unknown) => Promise<void> }) => {
-      onEvent = options.onEvent
-      return createMockStreamResult()
-    })
+  it('resolves from steps and emits a single finish event', async () => {
+    streamTextMock.mockImplementation(() => createMockStreamResult())
 
     const store = useLLM()
     const onStreamEvent = vi.fn()
-    let resolved = false
 
-    const pending = store.stream('model-a', provider, [{ role: 'user', content: 'hello' }] as Message[], {
+    await store.stream('model-a', provider, [{ role: 'user', content: 'hello' }] as Message[], {
       waitForTools: true,
       onStreamEvent,
-    }).then(() => {
-      resolved = true
     })
 
-    await vi.waitFor(() => expect(onEvent).toBeTypeOf('function'))
-    await onEvent!({ type: 'finish', finishReason: 'tool_calls' })
-    await Promise.resolve()
-    expect(resolved).toBe(true)
-
-    await onEvent!({ type: 'finish', finishReason: 'stop' })
-    await pending
-
-    expect(onStreamEvent).toHaveBeenCalledTimes(2)
+    expect(onStreamEvent).toHaveBeenCalledTimes(1)
+    expect(onStreamEvent).toHaveBeenCalledWith({ type: 'finish' })
   })
 
   it('ignores later error events after steps have resolved', async () => {
     let onEvent: ((event: unknown) => Promise<void>) | undefined
+    let resolveSteps: ((steps: unknown[]) => void) | undefined
     streamTextMock.mockImplementation((options: { onEvent: (event: unknown) => Promise<void> }) => {
       onEvent = options.onEvent
-      return createMockStreamResult()
+      return {
+        ...createMockStreamResult(),
+        steps: new Promise<unknown[]>((resolve) => {
+          resolveSteps = resolve
+        }),
+      }
     })
 
     const store = useLLM()
@@ -169,16 +161,26 @@ describe('isToolRelatedError', () => {
     })
 
     await vi.waitFor(() => expect(onEvent).toBeTypeOf('function'))
-    await onEvent!({ type: 'finish', finishReason: 'tool_calls' })
-    await onEvent!({ type: 'error', error: new Error('stream failed') })
+    resolveSteps?.([])
+    await Promise.resolve()
+    await onEvent!({ type: 'error', message: 'stream failed', cause: new Error('stream failed') })
     await expect(pending).resolves.toBeUndefined()
   })
 
   it('keeps builtin tools when stream steps resolve before a tool-related error event', async () => {
     const store = useLLM()
     const llmToolsStore = useLlmToolsStore()
-    const customTool = { name: 'custom-tool' } as any
+    const customTool = {
+      type: 'function',
+      function: {
+        name: 'custom-tool',
+        description: 'Custom tool.',
+        parameters: { type: 'object', properties: {} },
+      },
+      execute: vi.fn(async () => 'ok'),
+    } satisfies Tool
     const runtimeTool = {
+      type: 'function' as const,
       function: {
         name: 'runtime_play_chess_match',
         description: 'Start a runtime chess match.',
@@ -191,7 +193,7 @@ describe('isToolRelatedError', () => {
 
     streamTextMock.mockImplementationOnce((options: { onEvent: (event: unknown) => Promise<void>, tools?: unknown[] }) => {
       queueMicrotask(async () => {
-        await options.onEvent({ type: 'error', error: new Error('model does not support tools') })
+        await options.onEvent({ type: 'error', message: 'model does not support tools', cause: new Error('model does not support tools') })
       })
       return createMockStreamResult()
     })
@@ -204,15 +206,10 @@ describe('isToolRelatedError', () => {
     expect(Array.isArray(firstCallTools)).toBe(true)
     expect(mcpMock).toHaveBeenCalledTimes(1)
     expect(debugMock).toHaveBeenCalledTimes(1)
-    expect(firstCallTools).toContain(customTool)
+    expect(firstCallTools?.map(toolNameFrom)).toContain('custom-tool')
     expect(firstCallTools?.map(toolNameFrom)).toContain('runtime_play_chess_match')
 
-    streamTextMock.mockImplementationOnce((options: { onEvent: (event: unknown) => Promise<void>, tools?: unknown[] }) => {
-      queueMicrotask(async () => {
-        await options.onEvent({ type: 'finish', finishReason: 'stop' })
-      })
-      return createMockStreamResult()
-    })
+    streamTextMock.mockImplementationOnce(() => createMockStreamResult())
 
     await store.stream('model-a', provider, [{ role: 'user', content: 'hello again' }] as Message[], {
       tools: [customTool],
@@ -227,6 +224,7 @@ describe('isToolRelatedError', () => {
     const store = useLLM()
     const llmToolsStore = useLlmToolsStore()
     const playChessTool = {
+      type: 'function' as const,
       function: {
         name: 'runtime_open_chess_board',
         description: 'Open the runtime chess board.',
@@ -235,6 +233,7 @@ describe('isToolRelatedError', () => {
       execute: vi.fn(),
     }
     const runtimeMcpStatusTool = {
+      type: 'function' as const,
       function: {
         name: 'runtime_sync_mcp_status',
         description: 'Sync runtime MCP status.',
@@ -246,23 +245,22 @@ describe('isToolRelatedError', () => {
     llmToolsStore.registerTools('mcp', [runtimeMcpStatusTool as any])
     llmToolsStore.registerTools('plugin-tools', [playChessTool as any])
 
-    streamTextMock.mockImplementationOnce((options: { onEvent: (event: unknown) => Promise<void>, tools?: unknown[] }) => {
-      queueMicrotask(async () => {
-        await options.onEvent({ type: 'finish', finishReason: 'stop' })
-      })
-      return createMockStreamResult()
-    })
+    streamTextMock.mockImplementationOnce(() => createMockStreamResult())
 
     await store.stream('model-a', provider, [{ role: 'user', content: 'play chess' }] as Message[])
 
     const mergedTools = streamTextMock.mock.calls[0]?.[0]?.tools
-    expect(mergedTools).toEqual(expect.arrayContaining([runtimeMcpStatusTool, playChessTool]))
+    expect(mergedTools?.map(toolNameFrom)).toEqual(expect.arrayContaining([
+      'runtime_sync_mcp_status',
+      'runtime_open_chess_board',
+    ]))
   })
 
   it('prefers runtime-registered tools when duplicate tool names collide with builtin tools', async () => {
     const store = useLLM()
     const llmToolsStore = useLlmToolsStore()
     const builtinTool = {
+      type: 'function',
       function: {
         name: 'duplicate_runtime_tool',
         description: 'Builtin version.',
@@ -271,6 +269,7 @@ describe('isToolRelatedError', () => {
       execute: vi.fn(),
     } as unknown as Tool
     const runtimeTool = {
+      type: 'function' as const,
       function: {
         name: 'duplicate_runtime_tool',
         description: 'Runtime version.',
@@ -282,16 +281,11 @@ describe('isToolRelatedError', () => {
     mcpMock.mockResolvedValueOnce([builtinTool] as Tool[])
     llmToolsStore.registerTools('plugin-tools', [runtimeTool as any])
 
-    streamTextMock.mockImplementationOnce((options: { onEvent: (event: unknown) => Promise<void>, tools?: unknown[] }) => {
-      queueMicrotask(async () => {
-        await options.onEvent({ type: 'finish', finishReason: 'stop' })
-      })
-      return createMockStreamResult()
-    })
+    streamTextMock.mockImplementationOnce(() => createMockStreamResult())
 
     await store.stream('model-a', provider, [{ role: 'user', content: 'play chess' }] as Message[])
 
-    const mergedTools = streamTextMock.mock.calls[0]?.[0]?.tools as Array<{ function?: { name?: string } }>
+    const mergedTools = streamTextMock.mock.calls[0]?.[0]?.tools as Array<{ function?: { name?: string, description?: string } }>
     const duplicateNameTools = mergedTools.filter(tool => tool.function?.name === 'duplicate_runtime_tool')
 
     expect(duplicateNameTools).toHaveLength(1)
@@ -312,6 +306,7 @@ describe('isToolRelatedError', () => {
     const store = useLLM()
     const llmToolsStore = useLlmToolsStore()
     const runtimeTool = {
+      type: 'function' as const,
       function: {
         name: 'runtime_pending_tool',
         description: 'Pending runtime tool.',
@@ -326,12 +321,7 @@ describe('isToolRelatedError', () => {
 
     llmToolsStore.registerTools('plugin-tools', pendingTools as Promise<any[]>)
 
-    streamTextMock.mockImplementationOnce((options: { onEvent: (event: unknown) => Promise<void>, tools?: unknown[] }) => {
-      queueMicrotask(async () => {
-        await options.onEvent({ type: 'finish', finishReason: 'stop' })
-      })
-      return createMockStreamResult()
-    })
+    streamTextMock.mockImplementationOnce(() => createMockStreamResult())
 
     const pendingStream = store.stream('model-a', provider, [{ role: 'user', content: 'play chess' }] as Message[])
     await Promise.resolve()
