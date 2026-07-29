@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import type { VerifyEmailBroadcastEvent } from '../modules/verify-email-resume'
+
 import { SERVER_URL } from '@proj-airi/stage-ui/libs/server'
 import { useBroadcastChannel } from '@vueuse/core'
 import { computed, onMounted, watch } from 'vue'
@@ -6,8 +8,13 @@ import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 
 import { trackEmailVerificationCompleted, trackEmailVerificationFailed } from '../modules/analytics'
-import { buildCurrentOriginAuthUiUrl } from '../modules/auth-ui-base'
-import { getServerAuthBootstrapContext } from '../modules/server-auth-context'
+import { API_SERVER_URL_QUERY_PARAM, getServerAuthBootstrapContext } from '../modules/server-auth-context'
+import {
+  broadcastMatchesContinuation,
+  buildVerifyEmailBroadcastEvent,
+  normalizeTrustedAuthorizeContinueUrl,
+  shouldVerifiedSuccessTabNavigate,
+} from '../modules/verify-email-resume'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -30,36 +37,57 @@ const error = computed(() => {
 
 const verified = computed(() => route.query.verified === 'true')
 
-// Captured at mount time on the original tab (the one that just submitted the
-// sign-up form) so that, when the verification tab signals success, we know
-// where to resume the upstream OIDC flow. Empty when the sign-up was not
-// initiated inside an OIDC handoff.
+// OIDC / enroll resume target. Present on the pending tab after sign-up, and on
+// the email success tab when embedded in the verification callbackURL.
 const continueURL = computed(() => {
   const value = route.query.continueURL
   return typeof value === 'string' ? value : ''
 })
 
 // NOTICE:
-// Cross-tab signal between the verification-success tab (the one opened from
-// the email link) and the original "check your inbox" tab. Both tabs live on
-// the same origin (/ui/...), so BroadcastChannel works without setup.
+// Cross-tab signal between the email-link success tab and the original
+// "check your inbox" tab (same origin → BroadcastChannel).
 //
-// Why not poll /get-session every 2s? An abandoned pending tab would burn
-// 1800 requests/hour for no reason, and the request volume scales with time
-// the user takes to check their inbox. With BroadcastChannel the only work
-// happens when verification actually finishes.
+// Do not poll /get-session: an abandoned pending tab would burn request quota.
 //
-// Why still call /get-session at all? The verifying tab cannot complete the
-// OIDC handoff itself — the original tab is the only one carrying the PKCE
-// flowState in sessionStorage. So we wait for the signal, then fetch the
-// session once to make sure the cookie is live before navigating into the
-// OIDC continuation URL.
-type VerifyEmailEvent = 'verified'
-const { post, data, isSupported } = useBroadcastChannel<VerifyEmailEvent, VerifyEmailEvent>({
+// Web OIDC: the verified-success tab must NOT navigate to continueURL itself —
+// that tab lacks the original tab's PKCE sessionStorage. It only broadcasts a
+// continuation-keyed event so the matching pending tab can resume.
+//
+// Steam enrollment: continueURL carries enrollToken and Electron owns PKCE on
+// the loopback side, so the email success tab navigates after trust checks.
+// The pending tab must NOT also navigate on broadcast — that would double-hit
+// the single-use enrollToken on authorize.
+//
+// pending-mount still probes get-session for same-site / already-verified reload.
+const { post, data, isSupported } = useBroadcastChannel<VerifyEmailBroadcastEvent, VerifyEmailBroadcastEvent | string>({
   name: 'airi-auth-verify-email',
 })
 
-async function resumeIfSessionReady(): Promise<boolean> {
+function navigateToContinue(): boolean {
+  const trusted = normalizeTrustedAuthorizeContinueUrl(continueURL.value)
+  if (!trusted)
+    return false
+  window.location.href = trusted
+  return true
+}
+
+async function resumeIfSessionReady(source: 'pending-mount' | 'broadcast' | 'verified-success'): Promise<boolean> {
+  if (source === 'verified-success') {
+    if (!shouldVerifiedSuccessTabNavigate(continueURL.value))
+      return false
+    return navigateToContinue()
+  }
+
+  if (source === 'broadcast') {
+    // Steam enroll: the verified-success tab already navigates (Electron owns
+    // PKCE on loopback). Skipping here avoids a second authorize that races
+    // the single-use enrollToken. Plain web OIDC still resumes on the pending tab.
+    if (shouldVerifiedSuccessTabNavigate(continueURL.value))
+      return false
+    return navigateToContinue()
+  }
+
   try {
     const response = await fetch(new URL('/api/auth/get-session', apiServerUrl).toString(), {
       credentials: 'include',
@@ -72,11 +100,7 @@ async function resumeIfSessionReady(): Promise<boolean> {
     if (!payload?.session)
       return false
 
-    // Same-tab navigation preserves sessionStorage on the destination origin,
-    // so the original PKCE flowState saved by the OIDC client is still
-    // available when /auth/callback runs.
-    window.location.href = continueURL.value || buildCurrentOriginAuthUiUrl()
-    return true
+    return navigateToContinue()
   }
   catch {
     return false
@@ -84,13 +108,13 @@ async function resumeIfSessionReady(): Promise<boolean> {
 }
 
 onMounted(async () => {
-  // Verification-success tab: announce to any sibling pending tab that the
-  // session cookie has been written, then stay put so the user sees the
-  // success message. The pending tab does the OIDC continuation.
   if (verified.value) {
     trackEmailVerificationCompleted()
-    if (isSupported.value)
-      post('verified')
+    const event = buildVerifyEmailBroadcastEvent(continueURL.value)
+    if (isSupported.value && event)
+      post(event)
+    if (continueURL.value)
+      await resumeIfSessionReady('verified-success')
     return
   }
 
@@ -99,19 +123,17 @@ onMounted(async () => {
     return
   }
 
-  // Pending tab: cover the case where verification already happened before
-  // this tab subscribed (back-button navigation, page reload, etc.). One
-  // session check, no recurring poll.
-  await resumeIfSessionReady()
+  // Already-verified reload / late subscription: one get-session probe, no poll.
+  await resumeIfSessionReady('pending-mount')
 })
 
-// React to a verification event broadcast from the success tab. `data` flips
-// from null to 'verified' the moment the message arrives.
 watch(data, async (event) => {
-  if (event !== 'verified' || verified.value || error.value)
+  if (verified.value || error.value)
+    return
+  if (!broadcastMatchesContinuation(event, continueURL.value))
     return
 
-  await resumeIfSessionReady()
+  await resumeIfSessionReady('broadcast')
 })
 </script>
 
@@ -155,7 +177,7 @@ watch(data, async (event) => {
     </p>
 
     <RouterLink
-      to="/sign-in"
+      :to="{ path: '/sign-in', query: { [API_SERVER_URL_QUERY_PARAM]: apiServerUrl } }"
       :class="['mt-8 text-xs text-neutral-500 underline']"
     >
       {{ t('server.auth.verifyEmail.action.backToSignIn') }}
