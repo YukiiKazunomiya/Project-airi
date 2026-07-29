@@ -298,19 +298,12 @@ describe('azureAdapter.send', () => {
 })
 
 describe('stepfunAdapter', () => {
-  it('lists StepFun voices through unspeech provider=stepfun', async () => {
+  it('lists StepFun official voices without an unspeech request', async () => {
     const adapter = getAdapter('stepfun')
-    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({
-      voices: [{
-        id: 'cixingnansheng',
-        name: '磁性男声',
-        compatible_models: ['stepaudio-2.5-tts', 'step-tts-2', 'step-tts-mini'],
-      }],
-    }), { status: 200 })) as unknown as typeof fetch
+    const fetchImpl = vi.fn() as unknown as typeof fetch
 
     const voices = await adapter.getVoiceCatalog({
       adapterParams: {},
-      unspeechBaseURL: 'http://unspeech.local',
       fetchImpl,
     })
 
@@ -323,8 +316,7 @@ describe('stepfunAdapter', () => {
         }),
       ]),
     )
-    const [calledUrl] = (fetchImpl as unknown as { mock: { calls: [string, RequestInit][] } }).mock.calls[0]
-    expect(calledUrl).toBe('http://unspeech.local/api/voices?provider=stepfun')
+    expect(fetchImpl).not.toHaveBeenCalled()
   })
 
   it('posts OpenAI-compatible speech JSON to unspeech with model=stepfun/<model>', async () => {
@@ -379,6 +371,54 @@ describe('stepfunAdapter', () => {
     expect(result.body).toBeInstanceOf(ArrayBuffer)
   })
 
+  it('posts Step Plan speech directly to the subscription endpoint', async () => {
+    const adapter = getAdapter('stepfun')
+    const fetchImpl = vi.fn(async () => new Response(new Uint8Array([1, 2, 3]), {
+      status: 200,
+      headers: { 'content-type': 'audio/mpeg' },
+    })) as unknown as typeof fetch
+
+    const result = await adapter.send(
+      {
+        text: '你好',
+        voice: 'cixingnansheng',
+        responseFormat: 'mp3',
+        speed: 1.1,
+        extraOptions: {
+          instruction: '温柔、克制',
+        },
+      },
+      {
+        keyPlaintext: Buffer.from('step-plan-key', 'utf8'),
+        baseURL: 'https://api.stepfun.com/step_plan/v1/audio/speech',
+        unspeechBaseURL: 'http://unspeech.local:5933',
+        adapterParams: {
+          apiMode: 'step-plan',
+          model: 'stepaudio-2.5-tts',
+        },
+        fetchImpl,
+      },
+    )
+
+    const [calledURL, init] = (fetchImpl as unknown as { mock: { calls: [string, RequestInit][] } }).mock.calls[0]
+    expect(calledURL).toBe('https://api.stepfun.com/step_plan/v1/audio/speech')
+    expect(init.method).toBe('POST')
+    expect(init.headers).toMatchObject({
+      'Authorization': 'Bearer step-plan-key',
+      'Content-Type': 'application/json',
+    })
+    expect(JSON.parse(init.body as string)).toEqual({
+      model: 'stepaudio-2.5-tts',
+      input: '你好',
+      voice: 'cixingnansheng',
+      response_format: 'mp3',
+      speed: 1.1,
+      instruction: '温柔、克制',
+    })
+    expect(result.contentType).toBe('audio/mpeg')
+    expect(result.body).toBeInstanceOf(ArrayBuffer)
+  })
+
   it('passes voice_label through to unspeech for provider-level validation', async () => {
     const adapter = getAdapter('stepfun')
     const fetchImpl = vi.fn(async () => new Response(new Uint8Array([1]), {
@@ -421,6 +461,28 @@ describe('stepfunAdapter', () => {
         fetchImpl,
       },
     )).rejects.toMatchObject({ status: 401 })
+  })
+
+  it('preserves an unspeech request abort for router timeout classification', async () => {
+    const adapter = getAdapter('stepfun')
+    const abortController = new AbortController()
+    const abortError = new Error('attempt-timeout')
+    abortController.abort(abortError)
+    const fetchImpl = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      throw init?.signal?.reason ?? new Error('aborted')
+    }) as unknown as typeof fetch
+
+    await expect(adapter.send(
+      { text: 'hi', voice: 'cixingnansheng' },
+      {
+        keyPlaintext: Buffer.from('step-key', 'utf8'),
+        baseURL: 'https://api.stepfun.com/v1/audio/speech',
+        unspeechBaseURL: 'http://unspeech.local',
+        adapterParams: { model: 'stepaudio-2.5-tts' },
+        fetchImpl,
+        abortSignal: abortController.signal,
+      },
+    )).rejects.toBe(abortError)
   })
 })
 
